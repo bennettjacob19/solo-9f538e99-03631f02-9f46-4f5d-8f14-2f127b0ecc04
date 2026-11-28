@@ -72,6 +72,20 @@ class LimitRequest(BaseModel):
     limit_bytes: int = Field(ge=0)
 
 
+class FaultRequest(BaseModel):
+    """排障用的读盘故障/停顿注入 (仅作用于落盘待确认正文)。"""
+
+    fail_reads: bool | None = Field(
+        default=None, description="true: 落盘正文暂时读不到; false: 恢复文件"
+    )
+    fail_after_bytes: int | None = Field(
+        default=None, ge=0, description="失败前已能读到的字节数"
+    )
+    read_delay_ms: int | None = Field(
+        default=None, ge=0, le=60000, description="每次读盘块前停顿的毫秒数"
+    )
+
+
 # --------------------------------------------------------------------------- #
 # 应用装配
 # --------------------------------------------------------------------------- #
@@ -84,6 +98,12 @@ def create_app(
 ) -> FastAPI:
     udp_host = os.getenv("IPFIX_UDP_HOST", "127.0.0.1")
     udp_port = int(os.getenv("IPFIX_UDP_PORT", "4739"))
+    # 监听地址可能是 0.0.0.0 (容器对外收包); 样例端始终连回环地址,
+    # 这样同一进程既能被外部客户端使用, 样例端也不会连到 0.0.0.0。
+    sender_host = os.getenv(
+        "IPFIX_SENDER_HOST",
+        "127.0.0.1" if udp_host in ("0.0.0.0", "::", "") else udp_host,
+    )
     limit = int(os.getenv("IPFIX_PENDING_LIMIT", str(128 * 1024)))
     spill_dir = os.getenv("IPFIX_SPILL_DIR", default_spill_dir())
     spill_threshold = int(os.getenv("IPFIX_SPILL_THRESHOLD", "4096"))
@@ -92,11 +112,12 @@ def create_app(
         store = BodyStore(spill_dir, mem_spill_threshold=spill_threshold)
         manager = IpfixManager(store, limit_bytes=limit)
     if sender is None:
-        sender = SampleSender(udp_host, udp_port)
+        sender = SampleSender(sender_host, udp_port)
     state: dict[str, object] = {
         "transport": None,
         "spill_dir": spill_dir,
         "udp": (udp_host, udp_port),
+        "sender_target": (sender_host, udp_port),
     }
 
     @asynccontextmanager
@@ -251,6 +272,7 @@ def create_app(
     def status() -> dict:
         return {
             "udp_listen": state["udp"],
+            "sample_sender_target": state["sender_target"],
             "spill_dir": state["spill_dir"],
             **manager.snapshot(),
         }
@@ -269,6 +291,24 @@ def create_app(
         await manager.reset()
         sender.sent.clear()
         return {"reset": True, **manager.snapshot()}
+
+    @app.post("/admin/fault", tags=["管理"])
+    def set_fault(body: FaultRequest) -> dict:
+        """注入/解除读盘故障与停顿, 便于在 /docs 复现"文件暂时读不到"。"""
+        store = manager.store
+        if body.fail_reads is not None:
+            store.fail_spill_reads = body.fail_reads
+            if not body.fail_reads:
+                store.read_fault_after.clear()
+        if body.fail_after_bytes is not None:
+            store.fail_after_bytes = body.fail_after_bytes
+        if body.read_delay_ms is not None:
+            store.read_delay_seconds = body.read_delay_ms / 1000
+        return {
+            "fail_spill_reads": store.fail_spill_reads,
+            "fail_after_bytes": store.fail_after_bytes,
+            "read_delay_ms": int(store.read_delay_seconds * 1000),
+        }
 
     @app.get("/", include_in_schema=False)
     def root() -> dict:

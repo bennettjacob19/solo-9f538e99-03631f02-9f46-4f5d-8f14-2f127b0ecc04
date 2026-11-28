@@ -121,10 +121,14 @@ async def test_four_thousand_records_fit_128kib_and_backfill(manager):
     q = await _query(manager)
     assert q["egress_bytes"] == {2: 4000 * 10}
     assert q["backfill_read_bytes"] == len(raw)
-    # 峰值含正文 + 暂算 (4000 条工作记录 + 1 个出口槽)
-    assert manager.budget.peak_bytes >= len(raw) + 4000 * 16 + 32
+    # 峰值含未处理正文 + 本份工作记录 + 出口槽 + 读盘块缓冲:
+    # 正文记录部分转为工作记录口径 (不重复计数), 因此峰值 = 正文 + 缓冲 + 槽
+    assert manager.budget.peak_bytes >= len(raw) + 32
+    assert manager.budget.peak_intermediate_bytes >= 4000 * 16 + 32
     assert manager.budget.peak_bytes <= 128 * 1024
     assert manager.budget.current_bytes == 0
+    assert manager.budget.memory_bytes == 0
+    assert manager.budget.disk_bytes == 0
 
 
 async def test_groups_are_isolated_and_other_group_keeps_working(manager):

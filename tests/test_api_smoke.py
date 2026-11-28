@@ -152,3 +152,46 @@ async def test_over_limit_scenario_via_http(harness):
     await client.post("/admin/reset")
     resp = await client.get("/status")
     assert resp.json()["group_count"] == 0
+
+
+async def test_read_failure_query_and_template_resend_via_http(harness):
+    client, manager, sender = harness
+    ep = dict(ENDPOINT, src_port=6100)
+
+    # 大报文落盘
+    await client.post(
+        "/samples/data",
+        json={**ep, "variant": "A", "count": 400,
+              "ingress": 1, "egress": 2, "octets": 10},
+    )
+    # 注入读失败
+    resp = await client.post(
+        "/admin/fault", json={"fail_reads": True, "fail_after_bytes": 0}
+    )
+    assert resp.json()["fail_spill_reads"] is True
+
+    resp = await client.post("/samples/template", json={**ep, "variant": "A"})
+    assert resp.status_code == 200
+    group = resp.json()["group"]
+    assert group["status"] == "pending_confirmation"
+    assert group["backfill_incomplete"] is True
+    assert group["egress_bytes"] == {}
+
+    resp = await client.post("/groups/query", json=ep)
+    body = resp.json()
+    assert body["backfill_status"] == "incomplete"
+    assert "读取待确认正文失败" in body["backfill_error"]
+    assert body["read_failures"] == 1
+    assert body["status_text"].startswith("补计未完成")
+
+    # 恢复文件后原样重发模板 (留痕下标: 0=数据, 1=模板)
+    await client.post("/admin/fault", json={"fail_reads": False})
+    resp = await client.post("/samples/resend", json={"index": 1})
+    group = resp.json()["group"]
+    assert group["status"] == "active"
+    assert group["egress_bytes"] == {"2": 4000}
+    assert group["pending_datagrams"] == 0
+
+    # 原样重发数据报不累加
+    resp = await client.post("/samples/resend", json={"index": 0})
+    assert resp.json()["group"]["egress_bytes"] == {"2": 4000}

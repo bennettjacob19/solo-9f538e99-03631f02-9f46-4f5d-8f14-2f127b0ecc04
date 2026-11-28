@@ -14,9 +14,11 @@ COPY app ./app
 # 临时盘目录; compose 中以 tmpfs 挂载, 待确认落盘正文不进容器可写层
 ENV IPFIX_SPILL_DIR=/var/spill/ipfix \
     IPFIX_UDP_HOST=0.0.0.0 \
-    IPFIX_UDP_PORT=4739
+    IPFIX_UDP_PORT=4739 \
+    IPFIX_SENDER_HOST=127.0.0.1
 
-EXPOSE 8000/udp 8000/tcp 4739/udp
+# 对外接收 IPFIX (UDP), 提供 HTTP 排障接口
+EXPOSE 8000/tcp 4739/udp
 
 HEALTHCHECK --interval=10s --timeout=3s --retries=5 \
     CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/status', timeout=2)" || exit 1

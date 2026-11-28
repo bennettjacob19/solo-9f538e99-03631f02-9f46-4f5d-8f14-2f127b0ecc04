@@ -9,9 +9,10 @@ services:
       # UDP: IPFIX 接收端 (本机 netcat/自写客户端也可直打)
       - "4739:4739/udp"
     environment:
-      # 样例发包端与接收端在同一容器内走 loopback
-      IPFIX_UDP_HOST: "127.0.0.1"
+      # 对外监听所有网卡 (端口映射可用); 样例发包端仍走容器内 loopback
+      IPFIX_UDP_HOST: "0.0.0.0"
       IPFIX_UDP_PORT: "4739"
+      IPFIX_SENDER_HOST: "127.0.0.1"
       IPFIX_PENDING_LIMIT: "131072"   # 128 KiB
       IPFIX_SPILL_THRESHOLD: "4096"
       IPFIX_SPILL_DIR: "/var/spill/ipfix"
