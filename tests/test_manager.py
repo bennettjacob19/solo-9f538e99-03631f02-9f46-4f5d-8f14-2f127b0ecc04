@@ -121,8 +121,8 @@ async def test_four_thousand_records_fit_128kib_and_backfill(manager):
     q = await _query(manager)
     assert q["egress_bytes"] == {2: 4000 * 10}
     assert q["backfill_read_bytes"] == len(raw)
-    # 峰值含正文 + 暂算 (4000 条工作记录 + 1 个出口槽)
-    assert manager.budget.peak_bytes >= len(raw) + 4000 * 16 + 32
+    # 流式聚合: 峰值 = 正文 + 1 条在制工作记录 + 1 个新出口槽
+    assert manager.budget.peak_bytes == len(raw) + 16 + 32
     assert manager.budget.peak_bytes <= 128 * 1024
     assert manager.budget.current_bytes == 0
 

@@ -6,9 +6,13 @@
     "待确认" 与 "出口无流量"。
   * 模板到达: 组锁内串行补计, 按出接口累加 octetDeltaCount; 补计期间
     同组查询只能看到补计前或补计后的完整快照, 其他组的收发不受影响。
-  * 原样重发: 按整份 UDP 净荷哈希去重, 不重复累加。
-  * 全局预算: 待确认正文 (内存/临时盘) 与补计暂算结果统一计入字节上限,
-    超限只丢当份报文并标记本组统计不完整。
+  * 补计读盘故障: 待确认正文全部保留, 分组保持"待确认/补计未完成"并
+    记录原因; 文件恢复后原样重发模板即可重试补计 (重发模板被判重时
+    放行)。补计未完成期间新数据报仍按待确认规则入库, 出口统计不提前
+    入账。
+  * 原样重发: 按整份 UDP 净荷哈希去重, 已补计的数据报重发不累加。
+  * 全局预算: 待确认正文 (内存/临时盘) + 补计读盘缓冲 + 补计暂算结果
+    统一计入同一字节上限; 超限只丢当份报文并标记本组统计不完整。
 """
 
 from __future__ import annotations
@@ -19,16 +23,20 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 from . import ipfix
-from .storage import BodyStore, StoredBody
+from .storage import BodyReadError, BodyStore, StoredBody
 
 PENDING_STATUS = "pending_confirmation"
 ACTIVE_STATUS = "active"
 
 PENDING_TEXT = "待确认：模板未到，流量尚未计入（不等于出口无流量）"
+BACKFILL_INCOMPLETE_TEXT = (
+    "待确认：模板已到，但补计未完成，流量尚未计入（不等于出口无流量）"
+)
 ACTIVE_TEXT = "活跃：模板已到，按出接口计入字节数"
 
-# 补计暂算结果的记账口径 (见 _backfill 注释)
-INTERMEDIATE_BYTES_PER_RECORD = 16   # 解析出的工作记录
+# 补计暂算结果的记账口径 (见 _backfill 注释):
+# 流式聚合, 不保留工作记录列表, 故按在制记录与出口计数槽记账。
+INTERMEDIATE_BYTES_PER_RECORD = 16   # 每份报文解析期间的在制工作记录
 INTERMEDIATE_BYTES_PER_EGRESS = 32   # 每个新出口的暂存计数槽
 
 
@@ -43,6 +51,7 @@ class Budget:
     peak_bytes: int = 0
     memory_bytes: int = 0
     disk_bytes: int = 0
+    intermediate_bytes: int = 0
     peak_intermediate_bytes: int = 0
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
@@ -59,29 +68,41 @@ class Budget:
     async def reclassify(self, amount: int, on_disk: bool) -> None:
         async with self._lock:
             if on_disk:
-                self.memory_bytes -= amount
-                self.disk_bytes += amount
+                self.reclassify_locked(amount, to_disk=True)
             # 内存驻留时无需调整 (try_allocate 已计入 memory_bytes)
 
-    @asynccontextmanager
-    async def intermediate_scope(self, amount: int):
-        """补计暂算结果占用: 进入即校验, 不足抛 OverLimit, 退出释放。
+    def reclassify_locked(self, amount: int, *, to_disk: bool) -> None:
+        """锁内同步口径转换 (内存 <-> 临时盘), 总量不变。"""
 
-        注意: 补计外层会持有 budget 自身的锁, 因此这里走同步快路径。
+        if to_disk:
+            self.memory_bytes -= amount
+            self.disk_bytes += amount
+        else:
+            self.disk_bytes -= amount
+            self.memory_bytes += amount
+
+    def intermediate_acquire(self, amount: int) -> None:
+        """锁内同步申请补计暂算额度, 不足抛 OverLimit。
+
+        补计外层持有 budget 自身的锁, 故这里走同步快路径。
         """
 
         if amount <= 0:
-            yield
             return
         if self.current_bytes + amount > self.limit_bytes:
             raise OverLimit()
         self.current_bytes += amount
+        self.intermediate_bytes += amount
         self.peak_bytes = max(self.peak_bytes, self.current_bytes)
-        self.peak_intermediate_bytes = max(self.peak_intermediate_bytes, amount)
-        try:
-            yield
-        finally:
-            self.current_bytes -= amount
+        self.peak_intermediate_bytes = max(
+            self.peak_intermediate_bytes, self.intermediate_bytes
+        )
+
+    def intermediate_release(self, amount: int) -> None:
+        if amount <= 0:
+            return
+        self.current_bytes -= amount
+        self.intermediate_bytes -= amount
 
     def snapshot(self) -> dict:
         return {
@@ -90,6 +111,7 @@ class Budget:
             "peak_bytes": self.peak_bytes,
             "memory_bytes": self.memory_bytes,
             "disk_bytes": self.disk_bytes,
+            "intermediate_bytes": self.intermediate_bytes,
             "peak_intermediate_bytes": self.peak_intermediate_bytes,
         }
 
@@ -105,6 +127,7 @@ class Budget:
         self.peak_bytes = 0
         self.memory_bytes = 0
         self.disk_bytes = 0
+        self.intermediate_bytes = 0
         self.peak_intermediate_bytes = 0
 
 
@@ -131,6 +154,9 @@ class GroupState:
     over_limit_drops: int = 0
     incomplete: bool = False
     backfill_read_bytes: int = 0
+    backfill_read_failures: int = 0
+    backfill_error: str | None = None
+    backfill_retries: int = 0
     total_datagrams: int = 0
     template_datagrams: int = 0
     data_datagrams: int = 0
@@ -139,7 +165,22 @@ class GroupState:
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
 
+    @property
+    def backfill_incomplete(self) -> bool:
+        """模板已到但仍有未补计的待确认报文 (补计失败待重试)。"""
+
+        return self.template is not None and bool(self.pending)
+
     def summary(self) -> dict:
+        backfill_incomplete = self.backfill_incomplete
+        if self.status == ACTIVE_STATUS:
+            status_text = ACTIVE_TEXT
+        elif backfill_incomplete:
+            status_text = BACKFILL_INCOMPLETE_TEXT
+            if self.backfill_error:
+                status_text += f"；原因：{self.backfill_error}"
+        else:
+            status_text = PENDING_TEXT
         return {
             "group_key": self.key,
             "src_ip": self.src_ip,
@@ -147,14 +188,18 @@ class GroupState:
             "observation_domain_id": self.observation_domain_id,
             "template_id": self.template_id,
             "status": self.status,
-            "status_text": PENDING_TEXT if self.status == PENDING_STATUS else ACTIVE_TEXT,
+            "status_text": status_text,
             "template_variant": self.template_variant,
             "egress_bytes": dict(sorted(self.egress_bytes.items())),
             "pending_datagrams": len(self.pending),
             "pending_bytes": self.pending_bytes,
             "over_limit_drops": self.over_limit_drops,
             "incomplete": self.incomplete,
+            "backfill_incomplete": backfill_incomplete,
+            "backfill_error": self.backfill_error,
             "backfill_read_bytes": self.backfill_read_bytes,
+            "backfill_read_failures": self.backfill_read_failures,
+            "backfill_retries": self.backfill_retries,
             "total_datagrams": self.total_datagrams,
             "template_datagrams": self.template_datagrams,
             "data_datagrams": self.data_datagrams,
@@ -222,6 +267,17 @@ class IpfixManager:
             group.updated_at = time.time()
 
             if payload_hash in group.seen_hashes:
+                if msg.kind == "template" and group.backfill_incomplete:
+                    # 补计未完成: 原样重发模板 = 请求重试补计, 放行
+                    result = await self._maybe_backfill(group, retried=True)
+                    return {
+                        "accepted": True,
+                        "duplicate": False,
+                        "retried": True,
+                        "group_key": group.key,
+                        "status": group.status,
+                        **result,
+                    }
                 group.duplicate_datagrams += 1
                 return {
                     "accepted": True,
@@ -250,17 +306,34 @@ class IpfixManager:
         if first_arrival:
             group.template = msg.template
             group.template_variant = msg.template.variant
-            group.status = ACTIVE_STATUS
         group.template_datagrams += 1
 
-        if first_arrival and group.pending:
-            await self._backfill(group)
+        # 补计成功后才置活跃; 补计失败保持待确认, 等待重试
+        result = await self._maybe_backfill(group, retried=not first_arrival)
         return {
             "accepted": True,
             "duplicate": False,
             "group_key": group.key,
             "status": group.status,
-            "backfilled": first_arrival and bool(group.pending) or False,
+            **result,
+        }
+
+    async def _maybe_backfill(self, group: GroupState, *, retried: bool) -> dict:
+        """有待确认报文则触发补计; 全部补完才置活跃。"""
+
+        had_pending = bool(group.pending)
+        if had_pending:
+            if retried:
+                group.backfill_retries += 1
+            await self._backfill(group)
+        if not group.pending:
+            group.status = ACTIVE_STATUS
+            group.backfill_error = None
+        group.updated_at = time.time()
+        return {
+            "backfilled": had_pending and not group.pending,
+            "backfill_incomplete": bool(group.pending),
+            "backfill_error": group.backfill_error,
         }
 
     async def _handle_data(
@@ -272,8 +345,9 @@ class IpfixManager:
     ) -> dict:
         group.data_datagrams += 1
 
-        if group.template is None:
-            # 模板缺失: 正文进入待确认存储, 受全局字节预算约束
+        if group.template is None or group.pending:
+            # 模板缺失或补计未完成: 正文进入待确认存储, 受全局字节预算约束
+            # (补计未完成期间新报文按同一待确认规则接收, 出口统计不提前入账)
             if not await self.budget.try_allocate(len(raw)):
                 group.over_limit_drops += 1
                 group.incomplete = True
@@ -299,7 +373,7 @@ class IpfixManager:
                 "stored_on_disk": stored.on_disk,
             }
 
-        # 模板已在: 立即按出接口计入, 不占待确认预算
+        # 模板已在且补计完成: 立即按出接口计入, 不占待确认预算
         payload = ipfix.set_payload_of(raw)
         records = ipfix.parse_records(payload, group.template)
         for rec in records:
@@ -319,58 +393,97 @@ class IpfixManager:
     # ------------------------------------------------------------------ #
 
     async def _backfill(self, group: GroupState) -> None:
-        """组锁内执行: 逐份读取原报文, 按出接口补齐字节数。
+        """组锁内执行: 先锁外读回全部待确认正文, 再锁内流式聚合、原子提交。
 
-        原子性: 补计期间先在局部暂算, 全部报文处理完后一次性提交
-        egress_bytes 并清空 pending, 同组查询只能看到补计前或补计后的
-        完整快照。
+        读盘阶段 (预算锁外, 线程池): 读盘停顿不阻塞事件循环, 其他组照常
+        查询/收包。任一份读不到: 保留全部 pending, 记录故障原因, 分组保持
+        待确认 (补计未完成), 等文件恢复后重发模板重试; 失败轮次已读的
+        字节计入 backfill_read_bytes。
 
-        暂算记账口径: 每份报文解析出 N 条工作记录占 16N 字节;
-        每个此前不存在的出口计数槽占 32 字节。任一暂算分配超限,
+        聚合阶段 (预算锁内, 纯内存操作): 流式逐条解析聚合, 暂算按
+        "每份在制记录 16B + 每个新出口槽 32B" 记账; 读盘缓冲复用正文额度
+        (盘上正文读回内存即由盘口径转内存口径, 总量不变)。暂算申请超限
         只丢当份报文并置本组 incomplete, 其余报文继续补计。
+
+        原子性: 全部报文处理完后一次性提交 egress_bytes 并清空 pending,
+        同组查询只能看到补计前或补计后的完整快照。
         """
 
         assert group.template is not None
-        staged: dict[int, int] = {}
         entries = list(group.pending)
-        releases = [(entry.stored.size, entry.stored.on_disk) for entry in entries]
+        if not entries:
+            return
 
-        # 持有全局预算锁完成整个补计: 暂算的申请/释放全部为同步操作,
-        # 组锁 + 预算锁均不中途让出, 同组查询只能看到补计前/后的完整快照;
-        # 其他组只是暂时无法申请预算, 已缓存报文的读取/查询不受影响。
+        # 读盘缓冲记账: 盘上正文读回内存后额度由盘口径转内存口径,
+        # 与待确认正文、暂算结果合计仍受同一全局限额约束 (总量不变)。
         async with self.budget.locked():
             for entry in entries:
-                raw = entry.stored.read()
-                group.backfill_read_bytes += len(raw)
+                if entry.stored.on_disk:
+                    self.budget.reclassify_locked(entry.stored.size, to_disk=False)
+
+        raws: list[bytes] = []
+        read_error: str | None = None
+        for entry in entries:
+            try:
+                raw = await entry.stored.read_async()
+            except BodyReadError as exc:
+                read_error = str(exc)
+                group.backfill_read_failures += 1
+                break
+            raws.append(raw)
+            # 实际回读的原报文字节数: 失败轮次已读的字节也计入
+            group.backfill_read_bytes += len(raw)
+
+        if read_error is not None:
+            # 读盘故障: 口径转回, 保留全部待确认正文, 标记补计未完成
+            async with self.budget.locked():
+                for entry in entries:
+                    if entry.stored.on_disk:
+                        self.budget.reclassify_locked(entry.stored.size, to_disk=True)
+            group.backfill_error = read_error
+            group.incomplete = True
+            group.updated_at = time.time()
+            return
+
+        # 预算锁内流式聚合: 暂算申请全部为同步操作, 组锁 + 预算锁均不中途
+        # 让出, 同组查询只能看到补计前/后的完整快照; 其他组只是暂时无法
+        # 申请预算, 已缓存报文的读取/查询不受影响。
+        staged: dict[int, int] = {}
+        total_release = sum(entry.stored.size for entry in entries)
+        async with self.budget.locked():
+            slot_bytes = 0
+            for raw in raws:
                 payload = ipfix.set_payload_of(raw)
-                record_count = len(payload) // ipfix.RECORD_LEN
                 try:
-                    async with self.budget.intermediate_scope(
-                        record_count * INTERMEDIATE_BYTES_PER_RECORD
-                    ):
-                        records = ipfix.parse_records(payload, group.template)
-                        new_egress = [
-                            e
-                            for e in {r.egress for r in records}
-                            if e not in group.egress_bytes and e not in staged
-                        ]
-                        async with self.budget.intermediate_scope(
+                    self.budget.intermediate_acquire(INTERMEDIATE_BYTES_PER_RECORD)
+                    try:
+                        # 第一遍: 统计本份新出口 (出口集合本身即出口槽暂算)
+                        new_egress = {
+                            rec.egress
+                            for rec in ipfix.iter_records(payload, group.template)
+                            if rec.egress not in group.egress_bytes
+                            and rec.egress not in staged
+                        }
+                        # 先申请后聚合: 超限则整份不补, staged 不被部分污染
+                        self.budget.intermediate_acquire(
                             len(new_egress) * INTERMEDIATE_BYTES_PER_EGRESS
-                        ):
-                            for rec in records:
-                                staged[rec.egress] = (
-                                    staged.get(rec.egress, 0) + rec.octets
-                                )
+                        )
+                        slot_bytes += len(new_egress) * INTERMEDIATE_BYTES_PER_EGRESS
+                        # 第二遍: 流式聚合, 不保留工作记录列表
+                        for rec in ipfix.iter_records(payload, group.template):
+                            staged[rec.egress] = staged.get(rec.egress, 0) + rec.octets
+                    finally:
+                        self.budget.intermediate_release(INTERMEDIATE_BYTES_PER_RECORD)
                 except OverLimit:
                     group.over_limit_drops += 1
                     group.incomplete = True
+            if slot_bytes:
+                self.budget.intermediate_release(slot_bytes)
 
-            # 统一归还正文占用 (同步, 无中途 await)
-            total_release = sum(size for size, _ in releases)
-            disk_release = sum(size for size, on_disk in releases if on_disk)
+            # 统一归还正文占用: 盘上正文已在读盘缓冲转换时转为内存口径,
+            # 此处全部从内存口径释放 (同步, 无中途 await)
             self.budget.current_bytes -= total_release
-            self.budget.memory_bytes -= total_release - disk_release
-            self.budget.disk_bytes -= disk_release
+            self.budget.memory_bytes -= total_release
 
             # 一次性原子提交补计结果
             for egress, octets in staged.items():
@@ -382,7 +495,6 @@ class IpfixManager:
             self.store.delete(entry.stored)
         group.pending_bytes = 0
         group.pending.clear()
-        group.status = ACTIVE_STATUS
         group.updated_at = time.time()
 
     # ------------------------------------------------------------------ #

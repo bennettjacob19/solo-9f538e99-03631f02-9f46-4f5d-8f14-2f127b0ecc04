@@ -152,3 +152,55 @@ async def test_over_limit_scenario_via_http(harness):
     await client.post("/admin/reset")
     resp = await client.get("/status")
     assert resp.json()["group_count"] == 0
+
+
+async def test_backfill_read_failure_and_resend_via_http(harness):
+    client, manager, _sender = harness
+
+    # 1) 4000 条数据先到 (64020B 落临时盘) -> 待确认
+    resp = await client.post(
+        "/samples/data",
+        json={**ENDPOINT, "variant": "A", "count": 4000,
+              "ingress": 1, "egress": 2, "octets": 10},
+    )
+    assert resp.json()["group"]["pending_datagrams"] == 1
+
+    # 2) 落盘文件暂时读不到 -> 模板到达触发补计失败
+    key = manager.group_key(
+        ENDPOINT["src_ip"], ENDPOINT["src_port"],
+        ENDPOINT["observation_domain_id"], ENDPOINT["template_id"],
+    )
+    path = manager.groups[key].pending[0].stored.path
+    hidden = path.with_name(path.name + ".gone")
+    path.rename(hidden)
+
+    resp = await client.post("/samples/template", json={**ENDPOINT, "variant": "A"})
+    group = resp.json()["group"]
+    assert group["status"] == "pending_confirmation"  # 不显示活跃
+    assert group["backfill_incomplete"] is True
+    assert group["backfill_error"]
+
+    # 3) /groups/query 显示补计未完成及原因, 出口统计未提前入账
+    resp = await client.post("/groups/query", json=ENDPOINT)
+    group = resp.json()
+    assert group["backfill_incomplete"] is True
+    assert group["backfill_error"]
+    assert "补计未完成" in group["status_text"]
+    assert group["backfill_read_failures"] == 1
+    assert group["egress_bytes"] == {}
+    assert group["pending_datagrams"] == 1
+
+    # 4) 文件恢复后在 /docs 原样重发模板 (留痕下标 1) -> 重试补计成功
+    hidden.rename(path)
+    resp = await client.post("/samples/resend", json={"index": 1})
+    group = resp.json()["group"]
+    assert group["status"] == "active"
+    assert group["egress_bytes"] == {"2": 40000}
+    assert group["backfill_retries"] == 1
+    assert group["pending_datagrams"] == 0
+
+    # 5) 原样重发数据报 (留痕下标 0) -> 判重不累加
+    resp = await client.post("/samples/resend", json={"index": 0})
+    group = resp.json()["group"]
+    assert group["egress_bytes"] == {"2": 40000}
+    assert group["duplicate_datagrams"] == 1

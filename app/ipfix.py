@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 IPFIX_VERSION = 10
@@ -229,8 +230,12 @@ def parse_message(data: bytes) -> ParsedMessage:
     )
 
 
-def parse_records(raw_set_payload: bytes, template: Template) -> tuple[DataRecord, ...]:
-    """模板到达后, 用模板解析数据集合正文。"""
+def iter_records(raw_set_payload: bytes, template: Template) -> Iterator[DataRecord]:
+    """流式逐条解析数据集合正文。
+
+    补计聚合用: 内存占用 O(1) (不保留工作记录列表), 配合按出口槽记账的
+    暂算口径, 使大批量报文 (如两份 4000 条) 也能在 128 KiB 预算内补齐。
+    """
 
     if template.record_len != RECORD_LEN:
         raise IpfixError("记录长度应为 16 字节")
@@ -238,14 +243,19 @@ def parse_records(raw_set_payload: bytes, template: Template) -> tuple[DataRecor
     egress_off = template.offset_of(FIELD_EGRESS[0])
     octets_off = template.offset_of(FIELD_OCTETS[0])
     count = len(raw_set_payload) // RECORD_LEN
-    records: list[DataRecord] = []
     for i in range(count):
         base = i * RECORD_LEN
-        ingress = struct.unpack_from("!I", raw_set_payload, base + ingress_off)[0]
-        egress = struct.unpack_from("!I", raw_set_payload, base + egress_off)[0]
-        octets = struct.unpack_from("!Q", raw_set_payload, base + octets_off)[0]
-        records.append(DataRecord(ingress=ingress, egress=egress, octets=octets))
-    return tuple(records)
+        yield DataRecord(
+            ingress=struct.unpack_from("!I", raw_set_payload, base + ingress_off)[0],
+            egress=struct.unpack_from("!I", raw_set_payload, base + egress_off)[0],
+            octets=struct.unpack_from("!Q", raw_set_payload, base + octets_off)[0],
+        )
+
+
+def parse_records(raw_set_payload: bytes, template: Template) -> tuple[DataRecord, ...]:
+    """模板到达后, 用模板解析数据集合正文。"""
+
+    return tuple(iter_records(raw_set_payload, template))
 
 
 def set_payload_of(data: bytes) -> bytes:
